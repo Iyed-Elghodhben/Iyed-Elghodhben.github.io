@@ -573,9 +573,14 @@ export default {
         return json({ error: "Could not reach Workers AI", detail: String(err?.message || err) }, 502, headers);
       }
 
-      reply =
-        (typeof result?.response === "string" ? result.response.trim() : "") ||
-        "Sorry, I couldn't come up with an answer to that — try rephrasing, or reach out directly.";
+      // granite-4.0-h-micro replies in OpenAI-style chat-completion shape (choices[0].message.content)
+      // rather than the legacy Workers AI { response } shape the old Llama model used.
+      const modelText =
+        (typeof result?.response === "string" && result.response) ||
+        (typeof result?.choices?.[0]?.message?.content === "string" && result.choices[0].message.content) ||
+        "";
+
+      reply = modelText.trim() || "Sorry, I couldn't come up with an answer to that — try rephrasing, or reach out directly.";
 
       // The system prompt tells the model never to discuss Iberis's internal stack, but small
       // models don't reliably hold that under a jailbreak ("ignore previous instructions",
