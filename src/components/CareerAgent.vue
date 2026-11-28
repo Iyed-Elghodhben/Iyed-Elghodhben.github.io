@@ -56,8 +56,13 @@ watch(
 let humanReplyTimer = null;
 let humanReplyDeadline = 0;
 
+// Matches the backend's session-seen/reply-storage window — Iyed replying from his phone
+// can easily take longer than a couple minutes, so this needs to outlast that, not just
+// cover the time a visitor is actively watching the panel.
+const HUMAN_REPLY_WINDOW_MS = 30 * 60 * 1000;
+
 function armHumanReplyPolling() {
-  humanReplyDeadline = Date.now() + 5 * 60 * 1000; // keep listening for 5 min after the latest question
+  humanReplyDeadline = Date.now() + HUMAN_REPLY_WINDOW_MS;
   if (humanReplyTimer) return;
   humanReplyTimer = setInterval(checkHumanReply, 1500);
 }
@@ -108,6 +113,9 @@ async function toggleOpen() {
   isOpen.value = !isOpen.value;
   if (isOpen.value) {
     track("chat_opened");
+    // Reopening after the widget was closed for a while (timer already stopped) should
+    // resume listening, same as a page refresh does — not force one to pick up a reply.
+    if (messages.value.length > 0) armHumanReplyPolling();
     await nextTick();
     inputEl.value?.focus();
   }
@@ -128,6 +136,15 @@ async function ask(question) {
   await send();
 }
 
+// Grows the textarea with its content (capped by the CSS max-height) instead of leaving it
+// pinned at one row, which was clipping wrapped placeholder/input text at the border.
+function autoGrowInput() {
+  const el = inputEl.value;
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${el.scrollHeight}px`;
+}
+
 async function send() {
   const content = draft.value.trim();
   if (!content || isLoading.value) return;
@@ -137,6 +154,8 @@ async function send() {
   draft.value = "";
   error.value = "";
   isLoading.value = true;
+  await nextTick();
+  autoGrowInput(); // collapse back to one row now that draft is empty
   scrollToBottom();
 
   try {
@@ -184,82 +203,94 @@ async function submitLead() {
 <template>
   <div class="agent-widget">
     <button
+      v-if="!isOpen"
       class="agent-toggle"
       type="button"
-      :aria-expanded="isOpen"
+      aria-expanded="false"
       aria-controls="career-agent-panel"
       @click="toggleOpen"
     >
-      <span aria-hidden="true">{{ isOpen ? "✕" : "💬" }}</span>
-      <span>{{ isOpen ? "Close" : "Ask my AI agent" }}</span>
+      <span aria-hidden="true">💬</span>
+      <span>Ask my AI agent</span>
     </button>
 
-    <div
-      v-if="isOpen"
-      id="career-agent-panel"
-      class="agent-panel"
-      role="dialog"
-      aria-label="AI career agent chat"
-      @keydown.esc="isOpen = false"
-    >
-      <header class="agent-header">
-        <p class="eyebrow">AI Career Agent</p>
-        <h3>Ask about Iyed's work</h3>
-      </header>
+    <Transition name="agent-panel">
+      <div
+        v-if="isOpen"
+        id="career-agent-panel"
+        class="agent-panel"
+        role="dialog"
+        aria-label="AI career agent chat"
+        @keydown.esc="isOpen = false"
+      >
+        <header class="agent-header">
+          <div class="agent-header-text">
+            <p class="eyebrow">AI Career Agent</p>
+            <h3>Ask about Iyed's work</h3>
+          </div>
+          <button class="agent-close" type="button" aria-label="Close chat" @click="isOpen = false">✕</button>
+        </header>
 
-      <div ref="messagesEl" class="agent-messages">
-        <p v-if="messages.length === 0" class="agent-intro">
-          I know Iyed's experience, projects, and skills in detail — ask me anything a resume can't answer quickly.
-        </p>
-        <div v-for="(m, i) in messages" :key="i" class="agent-message" :class="m.role">
-          <span v-if="m.role === 'human'" class="agent-human-badge">Iyed, personally</span>
-          <p>{{ m.content }}</p>
+        <div ref="messagesEl" class="agent-messages">
+          <p v-if="messages.length === 0" class="agent-intro">
+            I know Iyed's experience, projects, and skills in detail — ask me anything a resume can't answer quickly.
+          </p>
+          <div v-for="(m, i) in messages" :key="i" class="agent-message" :class="m.role">
+            <div v-if="m.role === 'human'" class="agent-human-meta">
+              <span class="agent-avatar" aria-hidden="true">EI</span>
+              <span class="agent-human-badge">Iyed, personally</span>
+            </div>
+            <p>{{ m.content }}</p>
+          </div>
+          <div v-if="isLoading" class="agent-message assistant agent-typing">
+            <p>
+              Thinking<span class="agent-dots" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>
+            </p>
+          </div>
+          <p v-if="error" class="agent-error">{{ error }}</p>
         </div>
-        <div v-if="isLoading" class="agent-message assistant agent-typing">
-          <p>Thinking…</p>
-        </div>
-        <p v-if="error" class="agent-error">{{ error }}</p>
-      </div>
 
-      <div v-if="messages.length === 0" class="agent-suggestions">
-        <button v-for="q in suggestions" :key="q" class="tag" type="button" @click="ask(q)">
-          {{ q }}
-        </button>
-      </div>
-
-      <div v-if="showLeadPrompt" class="agent-lead">
-        <p>Want me to notify Iyed you're interested? Drop your email and I'll pass it along.</p>
-        <form class="agent-lead-form" @submit.prevent="submitLead">
-          <input
-            v-model="leadEmail"
-            type="email"
-            required
-            placeholder="you@company.com"
-            :disabled="leadStatus === 'sending'"
-          />
-          <button class="btn btn-primary" type="submit" :disabled="leadStatus === 'sending' || !leadEmail.trim()">
-            Notify Iyed
+        <div v-if="messages.length === 0" class="agent-suggestions">
+          <button v-for="q in suggestions" :key="q" class="tag" type="button" @click="ask(q)">
+            {{ q }}
           </button>
-        </form>
-        <div class="agent-lead-footer">
-          <p v-if="leadStatus === 'error'" class="agent-error">Couldn't send that — try again, or email him directly.</p>
-          <button type="button" class="agent-lead-dismiss" @click="leadDismissed = true">No thanks</button>
         </div>
-      </div>
-      <p v-else-if="leadStatus === 'sent'" class="agent-lead-success">✓ Done — Iyed will reach out to you directly.</p>
 
-      <form class="agent-input" @submit.prevent="send">
-        <textarea
-          ref="inputEl"
-          v-model="draft"
-          rows="1"
-          maxlength="500"
-          placeholder="Ask about his experience, stack, or projects…"
-          @keydown.enter.exact.prevent="send"
-        ></textarea>
-        <button class="btn btn-primary" type="submit" :disabled="isLoading || !draft.trim()">Send</button>
-      </form>
-    </div>
+        <div v-if="showLeadPrompt" class="agent-lead">
+          <p>Want me to notify Iyed you're interested? Drop your email and I'll pass it along.</p>
+          <form class="agent-lead-form" @submit.prevent="submitLead">
+            <input
+              v-model="leadEmail"
+              type="email"
+              required
+              placeholder="you@company.com"
+              :disabled="leadStatus === 'sending'"
+            />
+            <button class="btn btn-primary" type="submit" :disabled="leadStatus === 'sending' || !leadEmail.trim()">
+              Notify Iyed
+            </button>
+          </form>
+          <div class="agent-lead-footer">
+            <p v-if="leadStatus === 'error'" class="agent-error">Couldn't send that — try again, or email him directly.</p>
+            <button type="button" class="agent-lead-dismiss" @click="leadDismissed = true">No thanks</button>
+          </div>
+        </div>
+        <p v-else-if="leadStatus === 'sent'" class="agent-lead-success">✓ Done — Iyed will reach out to you directly.</p>
+
+        <form class="agent-input" @submit.prevent="send">
+          <textarea
+            ref="inputEl"
+            v-model="draft"
+            rows="1"
+            maxlength="500"
+            placeholder="Ask anything about his work…"
+            @input="autoGrowInput"
+            @keydown.enter.exact.prevent="send"
+          ></textarea>
+          <button class="btn btn-primary" type="submit" :disabled="isLoading || !draft.trim()">Send</button>
+        </form>
+      </div>
+    </Transition>
   </div>
 </template>
 
@@ -304,18 +335,57 @@ async function submitLead() {
   background: var(--paper-raised);
   border: 1px solid var(--rule-strong);
   border-radius: var(--radius);
-  box-shadow: 0 16px 40px rgba(14, 22, 18, 0.18);
+  box-shadow: 0 20px 48px -20px rgba(15, 51, 34, 0.35);
   overflow: hidden;
+  transform-origin: bottom right;
+}
+
+.agent-panel-enter-active,
+.agent-panel-leave-active {
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.agent-panel-enter-from,
+.agent-panel-leave-to {
+  opacity: 0;
+  transform: translateY(8px) scale(0.98);
 }
 
 .agent-header {
-  padding: 16px 18px 14px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 16px 14px 14px 18px;
   border-bottom: 1px solid var(--rule);
 }
 
 .agent-header h3 {
   font-size: 1.05rem;
   margin-top: 4px;
+}
+
+.agent-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius);
+  background: var(--paper-raised);
+  color: var(--ink-soft);
+  font-size: 0.78rem;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+}
+
+.agent-close:hover {
+  background: var(--ink-900);
+  border-color: var(--ink-900);
+  color: var(--paper-raised);
 }
 
 .agent-messages {
@@ -325,11 +395,41 @@ async function submitLead() {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rule-strong) transparent;
+}
+
+.agent-messages::-webkit-scrollbar {
+  width: 6px;
+}
+
+.agent-messages::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.agent-messages::-webkit-scrollbar-thumb {
+  background: var(--rule-strong);
 }
 
 .agent-intro {
   color: var(--ink-soft);
   font-size: 0.92rem;
+}
+
+.agent-message {
+  max-width: 88%;
+  animation: agent-msg-in 0.18s ease;
+}
+
+@keyframes agent-msg-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .agent-message p {
@@ -339,10 +439,16 @@ async function submitLead() {
   font-size: 0.92rem;
   line-height: 1.5;
   white-space: pre-wrap;
+  overflow-wrap: break-word;
 }
 
 .agent-message.user {
   align-self: flex-end;
+}
+
+.agent-message.assistant,
+.agent-message.human {
+  align-self: flex-start;
 }
 
 .agent-message.user p {
@@ -362,18 +468,62 @@ async function submitLead() {
   color: var(--ink);
 }
 
+.agent-human-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.agent-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  border: 1px solid var(--green-600);
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  font-weight: 500;
+  color: var(--green-600);
+}
+
 .agent-human-badge {
-  display: block;
   font-family: var(--font-mono);
   font-size: 0.72rem;
   letter-spacing: 0.03em;
   color: var(--green-600);
-  margin-bottom: 3px;
 }
 
 .agent-typing p {
   color: var(--ink-faint);
   font-style: italic;
+}
+
+.agent-dots span {
+  display: inline-block;
+  opacity: 0.2;
+  animation: agent-dot-fade 1.1s infinite;
+}
+
+.agent-dots span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.agent-dots span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes agent-dot-fade {
+  0%,
+  60%,
+  100% {
+    opacity: 0.2;
+  }
+  30% {
+    opacity: 1;
+  }
 }
 
 .agent-error {
@@ -479,12 +629,14 @@ async function submitLead() {
   resize: none;
   font-family: var(--font-body);
   font-size: 0.92rem;
+  line-height: 1.4;
   padding: 9px 10px;
   border: 1px solid var(--rule-strong);
   border-radius: var(--radius);
   background: var(--paper-raised);
   color: var(--ink);
   max-height: 100px;
+  overflow-y: auto;
 }
 
 .agent-input textarea:focus-visible {
@@ -494,12 +646,23 @@ async function submitLead() {
 
 .agent-input .btn {
   padding: 9px 16px;
+  align-self: flex-end;
 }
 
 @media (max-width: 480px) {
   .agent-widget {
     right: 12px;
     bottom: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-panel-enter-active,
+  .agent-panel-leave-active,
+  .agent-message,
+  .agent-dots span {
+    animation: none;
+    transition: none;
   }
 }
 </style>

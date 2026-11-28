@@ -272,7 +272,9 @@ async function handleTrack(request, env, ctx, headers) {
 // Fallback for typing the command directly: "/reply <sessionId> <message text>".
 const REPLY_COMMAND_PATTERN = /^\/reply\s+(\S+)\s+([\s\S]+)$/;
 const CALLBACK_DATA_PATTERN = /^reply:(\S+)$/;
-const HUMAN_REPLY_TTL = 60 * 10;
+// Matches SESSION_SEEN_TTL — no point expiring the reply sooner than a visitor could
+// plausibly still be polling for it (Iyed replying from his phone can take a while).
+const HUMAN_REPLY_TTL = SESSION_SEEN_TTL;
 const FORCE_REPLY_TTL = 60 * 10; // plenty of time to type a reply after tapping the button
 
 async function deliverHumanReply(env, sessionId, replyText) {
@@ -559,7 +561,10 @@ export default {
         })),
       ];
 
-      const model = env.AI_MODEL || "@cf/meta/llama-3.1-8b-instruct-fp8";
+      // llama-3.1-8b-instruct-fp8 (and the whole 3.1/3.2 Llama line) was deprecated by
+      // Cloudflare on 2026-11-20, which made every chat request 502 immediately — granite
+      // is the closest active replacement in size/cost for a small Q&A assistant like this.
+      const model = env.AI_MODEL || "@cf/ibm-granite/granite-4.0-h-micro";
 
       let result;
       try {
