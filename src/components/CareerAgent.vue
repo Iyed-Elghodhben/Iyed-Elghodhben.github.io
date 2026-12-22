@@ -45,6 +45,90 @@ function getSessionId() {
 }
 const sessionId = getSessionId();
 
+// --- Voice mode (free, browser-native): speech-to-text to ask, text-to-speech to answer.
+// Uses the Web Speech API — no backend, no API keys, no cost. Speech recognition is
+// Chrome/Edge-only, so the mic button is hidden where unsupported and typing still works.
+const SpeechRecognitionClass =
+  typeof window !== "undefined" ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
+const voiceSupported = !!SpeechRecognitionClass;
+const speechSupported = typeof window !== "undefined" && "speechSynthesis" in window;
+
+const isListening = ref(false);
+// Whether the agent reads answers aloud. Persisted across sessions so the choice sticks.
+const speakReplies = ref(typeof localStorage !== "undefined" && localStorage.getItem("career-agent-speak") === "1");
+
+let recognition = null;
+
+function ensureRecognition() {
+  if (recognition || !voiceSupported) return recognition;
+  recognition = new SpeechRecognitionClass();
+  recognition.lang = "en-US";
+  recognition.interimResults = true;
+  recognition.maxAlternatives = 1;
+
+  recognition.onresult = (event) => {
+    let transcript = "";
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      transcript += event.results[i][0].transcript;
+    }
+    draft.value = transcript;
+    autoGrowInput();
+    // A final result means the visitor stopped speaking — send the question automatically.
+    if (event.results[event.results.length - 1].isFinal) {
+      isListening.value = false;
+      recognition.stop();
+      send();
+    }
+  };
+
+  recognition.onerror = () => {
+    isListening.value = false;
+  };
+  recognition.onend = () => {
+    isListening.value = false;
+  };
+  return recognition;
+}
+
+function toggleListening() {
+  if (!voiceSupported) return;
+  if (isListening.value) {
+    recognition?.stop();
+    isListening.value = false;
+    return;
+  }
+  // Talking over the previous spoken answer is jarring — cut it off before listening.
+  stopSpeaking();
+  const rec = ensureRecognition();
+  draft.value = "";
+  try {
+    rec.start();
+    isListening.value = true;
+    track("voice_ask");
+  } catch {
+    // start() throws if called while a previous session is still winding down — just reset.
+    isListening.value = false;
+  }
+}
+
+function stopSpeaking() {
+  if (speechSupported) window.speechSynthesis.cancel();
+}
+
+function speak(text) {
+  if (!speakReplies.value || !speechSupported || !text) return;
+  stopSpeaking();
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = "en-US";
+  window.speechSynthesis.speak(utterance);
+}
+
+function toggleSpeakReplies() {
+  speakReplies.value = !speakReplies.value;
+  localStorage.setItem("career-agent-speak", speakReplies.value ? "1" : "0");
+  if (!speakReplies.value) stopSpeaking();
+}
+
 watch(
   messages,
   (value) => {
@@ -128,7 +212,19 @@ onMounted(() => {
     armHumanReplyPolling();
   }
 });
-onUnmounted(stopHumanReplyPolling);
+onUnmounted(() => {
+  stopHumanReplyPolling();
+  recognition?.abort?.();
+  stopSpeaking();
+});
+
+// Closing the panel should silence any answer still being read aloud and stop the mic.
+watch(isOpen, (open) => {
+  if (!open) {
+    recognition?.stop();
+    stopSpeaking();
+  }
+});
 
 async function ask(question) {
   track("suggestion_clicked");
@@ -169,6 +265,7 @@ async function send() {
 
     const data = await res.json();
     messages.value.push({ role: "assistant", content: data.reply });
+    speak(data.reply);
     armHumanReplyPolling();
   } catch {
     error.value = "Couldn't reach the agent right now — email iyed.elghodhben@gmail.com directly.";
@@ -228,7 +325,20 @@ async function submitLead() {
             <p class="eyebrow">AI Career Agent</p>
             <h3>Ask about Iyed's work</h3>
           </div>
-          <button class="agent-close" type="button" aria-label="Close chat" @click="isOpen = false">✕</button>
+          <div class="agent-header-actions">
+            <button
+              v-if="speechSupported"
+              class="agent-icon-btn"
+              type="button"
+              :aria-pressed="speakReplies"
+              :aria-label="speakReplies ? 'Turn off spoken answers' : 'Read answers aloud'"
+              :title="speakReplies ? 'Spoken answers: on' : 'Spoken answers: off'"
+              @click="toggleSpeakReplies"
+            >
+              {{ speakReplies ? "🔊" : "🔇" }}
+            </button>
+            <button class="agent-close" type="button" aria-label="Close chat" @click="isOpen = false">✕</button>
+          </div>
         </header>
 
         <div ref="messagesEl" class="agent-messages">
@@ -283,10 +393,22 @@ async function submitLead() {
             v-model="draft"
             rows="1"
             maxlength="500"
-            placeholder="Ask anything about his work…"
+            :placeholder="isListening ? 'Listening…' : 'Ask anything about his work…'"
             @input="autoGrowInput"
             @keydown.enter.exact.prevent="send"
           ></textarea>
+          <button
+            v-if="voiceSupported"
+            class="agent-mic"
+            :class="{ listening: isListening }"
+            type="button"
+            :aria-pressed="isListening"
+            :aria-label="isListening ? 'Stop listening' : 'Ask by voice'"
+            :title="isListening ? 'Listening… click to stop' : 'Ask by voice'"
+            @click="toggleListening"
+          >
+            🎤
+          </button>
           <button class="btn btn-primary" type="submit" :disabled="isLoading || !draft.trim()">Send</button>
         </form>
       </div>
@@ -363,6 +485,32 @@ async function submitLead() {
 .agent-header h3 {
   font-size: 1.05rem;
   margin-top: 4px;
+}
+
+.agent-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.agent-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius);
+  background: var(--paper-raised);
+  font-size: 0.82rem;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+
+.agent-icon-btn:hover {
+  border-color: var(--green-600);
 }
 
 .agent-close {
@@ -649,6 +797,43 @@ async function submitLead() {
   align-self: flex-end;
 }
 
+.agent-mic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 42px;
+  align-self: flex-end;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius);
+  background: var(--paper-raised);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease, transform 0.18s ease;
+}
+
+.agent-mic:hover {
+  border-color: var(--green-600);
+  transform: translateY(-1px);
+}
+
+.agent-mic.listening {
+  background: var(--green-900);
+  border-color: var(--green-900);
+  animation: agent-mic-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes agent-mic-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(15, 51, 34, 0.4);
+  }
+  50% {
+    box-shadow: 0 0 0 7px rgba(15, 51, 34, 0);
+  }
+}
+
 @media (max-width: 480px) {
   .agent-widget {
     right: 12px;
@@ -660,7 +845,8 @@ async function submitLead() {
   .agent-panel-enter-active,
   .agent-panel-leave-active,
   .agent-message,
-  .agent-dots span {
+  .agent-dots span,
+  .agent-mic.listening {
     animation: none;
     transition: none;
   }
