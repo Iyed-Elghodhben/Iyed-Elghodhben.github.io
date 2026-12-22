@@ -1,4 +1,5 @@
 name = "iyed-career-agent"
+account_id = "f0ad441ef78ea3e23b6e5d7000fcda80"
 main = "src/index.js"
 compatibility_date = "2024-11-01"
 
