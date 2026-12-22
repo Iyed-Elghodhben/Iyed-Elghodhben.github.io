@@ -77,8 +77,42 @@ let recordTimer = null;
 let recordCap = null;
 // Set when the visitor cancels, so onstop discards the clip instead of transcribing it.
 let recordingCancelled = false;
-// Holds the playable clip URL between transcription and send(), so the sent message can carry it.
+// Holds the playable clip (and its length) between transcription and send(), so the sent message
+// can carry them into its bubble.
 let pendingAudioUrl = null;
+let pendingAudioDuration = 0;
+
+// Playback state for the voice-message bubbles — only one clip plays at a time.
+const playingId = ref(null);
+const audioProgress = ref(0);
+let currentAudio = null;
+
+function formatDuration(total) {
+  const s = Math.max(0, Math.round(total || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function toggleAudio(message, id) {
+  if (playingId.value === id) {
+    currentAudio?.pause();
+    playingId.value = null;
+    return;
+  }
+  currentAudio?.pause();
+  currentAudio = new Audio(message.audioUrl);
+  playingId.value = id;
+  audioProgress.value = 0;
+  currentAudio.ontimeupdate = () => {
+    if (currentAudio?.duration) audioProgress.value = currentAudio.currentTime / currentAudio.duration;
+  };
+  currentAudio.onended = () => {
+    playingId.value = null;
+    audioProgress.value = 0;
+  };
+  currentAudio.play().catch(() => {
+    playingId.value = null;
+  });
+}
 
 function pickMimeType() {
   const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"];
@@ -166,6 +200,7 @@ async function transcribeAndSend(blob) {
       return;
     }
     pendingAudioUrl = URL.createObjectURL(blob);
+    pendingAudioDuration = recordSeconds.value;
     draft.value = text;
     await send();
   } catch {
@@ -202,6 +237,7 @@ watch(
       if (!m.audioUrl) return m;
       const copy = { ...m };
       delete copy.audioUrl;
+      delete copy.audioDuration;
       return copy;
     });
     sessionStorage.setItem(MESSAGES_KEY, JSON.stringify(serializable));
@@ -289,6 +325,7 @@ onUnmounted(() => {
   recordingCancelled = true;
   stopRecording();
   cleanupRecording();
+  currentAudio?.pause();
   stopSpeaking();
 });
 
@@ -296,6 +333,8 @@ onUnmounted(() => {
 watch(isOpen, (open) => {
   if (!open) {
     cancelRecording();
+    currentAudio?.pause();
+    playingId.value = null;
     stopSpeaking();
   }
 });
@@ -323,7 +362,9 @@ async function send() {
   const userMessage = { role: "user", content };
   if (pendingAudioUrl) {
     userMessage.audioUrl = pendingAudioUrl;
+    userMessage.audioDuration = pendingAudioDuration;
     pendingAudioUrl = null;
+    pendingAudioDuration = 0;
   }
   messages.value.push(userMessage);
   draft.value = "";
@@ -429,7 +470,20 @@ async function submitLead() {
               <span class="agent-avatar" aria-hidden="true">EI</span>
               <span class="agent-human-badge">Iyed, personally</span>
             </div>
-            <audio v-if="m.audioUrl" class="agent-audio" :src="m.audioUrl" controls preload="metadata"></audio>
+            <button
+              v-if="m.audioUrl"
+              class="agent-voice"
+              :class="{ playing: playingId === i }"
+              type="button"
+              :aria-label="playingId === i ? 'Pause voice message' : 'Play voice message'"
+              @click="toggleAudio(m, i)"
+            >
+              <span class="agent-voice-icon" aria-hidden="true">{{ playingId === i ? "⏸" : "▶" }}</span>
+              <span class="agent-voice-bar">
+                <span class="agent-voice-fill" :style="{ width: (playingId === i ? audioProgress * 100 : 0) + '%' }"></span>
+              </span>
+              <span class="agent-voice-time">{{ formatDuration(m.audioDuration) }}</span>
+            </button>
             <p>{{ m.content }}</p>
           </div>
           <div v-if="isLoading" class="agent-message assistant agent-typing">
@@ -726,16 +780,52 @@ async function submitLead() {
   color: var(--ink);
 }
 
-.agent-audio {
-  display: block;
-  width: 240px;
+.agent-voice {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  width: 210px;
   max-width: 100%;
-  height: 40px;
   margin-bottom: 6px;
+  padding: 8px 12px;
+  border: none;
+  border-radius: var(--radius);
+  background: var(--green-900);
+  color: var(--paper-raised);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  cursor: pointer;
 }
 
-.agent-message.user .agent-audio {
+.agent-message.user .agent-voice {
   margin-left: auto;
+}
+
+.agent-voice-icon {
+  flex-shrink: 0;
+  font-size: 0.7rem;
+  line-height: 1;
+}
+
+.agent-voice-bar {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.28);
+  overflow: hidden;
+}
+
+.agent-voice-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--paper-raised);
+  transition: width 0.12s linear;
+}
+
+.agent-voice-time {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .agent-human-meta {
