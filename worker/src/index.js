@@ -88,7 +88,7 @@ async function sendTelegram(env, text, extra) {
 async function lookupNetwork(ip) {
   if (!ip || ip === "unknown") return null;
   try {
-    const res = await fetch(`http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,country,city,isp,org`);
+    const res = await fetch(`http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,country,regionName,city,isp,org,timezone`);
     if (!res.ok) return null;
     const data = await res.json();
     return data.status === "success" ? data : null;
@@ -97,11 +97,28 @@ async function lookupNetwork(ip) {
   }
 }
 
+// Networks where the IP points at an anonymizing service (Cloudflare WARP, VPNs, Tor exits),
+// not at the visitor. For these, the "city" is the VPN server's city and is misleading.
+const VPN_NETWORK_PATTERN =
+  /\b(warp|vpn|proxy|tor exit|cloudflare|mullvad|nordvpn|expressvpn|surfshark|protonvpn|windscribe|cyberghost|ipvanish|tunnelbear|private internet access)\b/i;
+
+function isAnonymizedNetwork(info) {
+  return VPN_NETWORK_PATTERN.test(`${info.org || ""} ${info.isp || ""}`);
+}
+
 function formatNetwork(info) {
   if (!info) return "";
+
+  // VPN/WARP: say so plainly instead of reporting the VPN server's city as if it were the visitor.
+  if (isAnonymizedNetwork(info)) {
+    const label = /warp/i.test(`${info.org} ${info.isp}`) ? "Cloudflare WARP" : "VPN / proxy";
+    return `🔒 ${label} — real location hidden`;
+  }
+
   const org = info.org && info.org !== info.isp ? `${info.org} (${info.isp})` : info.isp;
-  const place = [info.city, info.country].filter(Boolean).join(", ");
-  return [org, place].filter(Boolean).join(" · ");
+  const place = [info.city, info.regionName, info.country].filter(Boolean).join(", ");
+  const base = [org, place].filter(Boolean).join(" · ");
+  return info.timezone ? `${base} · 🕐 ${info.timezone}` : base;
 }
 
 // How long a "someone just asked a question" marker lives, so the webhook can tell a typo'd
