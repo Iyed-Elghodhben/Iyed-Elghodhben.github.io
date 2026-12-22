@@ -9,9 +9,12 @@ import ExperienceSection from "./components/ExperienceSection.vue";
 import ContactSection from "./components/ContactSection.vue";
 import AppFooter from "./components/AppFooter.vue";
 import CareerAgent from "./components/CareerAgent.vue";
-import { notifyVisit } from "./lib/analytics";
+import { notifyVisit, shareLocation } from "./lib/analytics";
 
-onMounted(notifyVisit);
+onMounted(() => {
+  notifyVisit();
+  shareLocation();
+});
 </script>
 
 <template>

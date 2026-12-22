@@ -189,6 +189,39 @@ async function handleVisit(request, env, ctx, headers, origin, ip) {
   return json({ ok: true }, 200, headers);
 }
 
+// A visitor allowed the browser's location prompt, so we have real GPS coordinates (precise and
+// VPN-proof — GPS comes from the device, not the IP). Sends Iyed a tap-to-open Google Maps pin.
+async function notifyTelegramOfGeo(env, origin, lat, lng, accuracy, path) {
+  const mapUrl = `https://www.google.com/maps?q=${lat},${lng}`;
+  const text =
+    `📍 A visitor shared their PRECISE location (${origin})` +
+    (path ? `\n🔗 ${path}` : "") +
+    (Number.isFinite(accuracy) ? `\n🎯 Accurate to ~${Math.round(accuracy)} m` : "") +
+    `\n🗺️ ${mapUrl}`;
+
+  await sendTelegram(env, text);
+}
+
+async function handleGeo(request, env, ctx, headers, origin) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+
+  const lat = Number(body.latitude);
+  const lng = Number(body.longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return json({ error: "Invalid coordinates" }, 400, headers);
+  }
+
+  const path = String(body.path ?? "").slice(0, 200);
+  ctx.waitUntil(notifyTelegramOfGeo(env, origin, lat, lng, Number(body.accuracy), path));
+
+  return json({ ok: true }, 200, headers);
+}
+
 async function handleLead(request, env, ctx, headers, ip) {
   let body;
   try {
@@ -468,7 +501,7 @@ export default {
       // chat endpoint is different: rather than leave the visitor stuck on an error, skip the
       // (costly) model call but still notify Iyed with the same tap-to-reply button, and hand
       // the visitor a reply that keeps the widget listening for him instead of a dead end.
-      if (url.pathname === "/lead" || url.pathname === "/track" || url.pathname === "/visit") {
+      if (url.pathname === "/lead" || url.pathname === "/track" || url.pathname === "/visit" || url.pathname === "/geo") {
         return json(
           { error: "Too many requests — please wait a moment before asking again." },
           429,
@@ -503,6 +536,10 @@ export default {
 
     if (url.pathname === "/track") {
       return handleTrack(request, env, ctx, headers);
+    }
+
+    if (url.pathname === "/geo") {
+      return handleGeo(request, env, ctx, headers, allowedOrigin);
     }
 
     if (url.pathname === "/visit") {

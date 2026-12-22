@@ -26,3 +26,28 @@ export function notifyVisit() {
     }),
   }).catch(() => {});
 }
+
+// Asks the browser for the visitor's real GPS position as soon as the site opens. The browser
+// shows its own "Allow location?" prompt — if the visitor allows it we get a precise pin (works
+// even behind a VPN/WARP, since GPS comes from the device, not the IP); if they block or ignore
+// it we stay silent and the IP-based visit notification already covers the fallback.
+const GEO_FLAG = "portfolio-geo-sent";
+
+export function shareLocation() {
+  if (!navigator.geolocation) return;
+  if (sessionStorage.getItem(GEO_FLAG)) return;
+
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      sessionStorage.setItem(GEO_FLAG, "1");
+      const { latitude, longitude, accuracy } = pos.coords;
+      fetch(`${AGENT_ENDPOINT}/geo`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ latitude, longitude, accuracy, path: location.pathname }),
+      }).catch(() => {});
+    },
+    () => {}, // denied or ignored → stay silent, the IP visit notification is the fallback
+    { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 },
+  );
+}
