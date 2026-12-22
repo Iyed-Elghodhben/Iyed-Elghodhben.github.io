@@ -59,6 +59,19 @@ const speakReplies = ref(typeof localStorage !== "undefined" && localStorage.get
 
 let recognition = null;
 
+// Recognition already stops on its own when the visitor stops talking (continuous = false).
+// This is a hard safety cap so a hot mic — background noise, someone who walked away — can't
+// keep listening indefinitely; it force-stops after 60s and sends whatever was captured.
+const MAX_LISTEN_MS = 60 * 1000;
+let listenTimeout = null;
+
+function clearListenTimeout() {
+  if (listenTimeout) {
+    clearTimeout(listenTimeout);
+    listenTimeout = null;
+  }
+}
+
 function ensureRecognition() {
   if (recognition || !voiceSupported) return recognition;
   recognition = new SpeechRecognitionClass();
@@ -84,8 +97,11 @@ function ensureRecognition() {
   recognition.onerror = () => {
     isListening.value = false;
   };
+  // Fires on every stop path — natural end-of-speech, manual stop, or the 60s cap — so clear
+  // the safety timer here once rather than in each caller.
   recognition.onend = () => {
     isListening.value = false;
+    clearListenTimeout();
   };
   return recognition;
 }
@@ -105,6 +121,7 @@ function toggleListening() {
     rec.start();
     isListening.value = true;
     track("voice_ask");
+    listenTimeout = setTimeout(() => recognition?.stop(), MAX_LISTEN_MS);
   } catch {
     // start() throws if called while a previous session is still winding down — just reset.
     isListening.value = false;
@@ -214,6 +231,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   stopHumanReplyPolling();
+  clearListenTimeout();
   recognition?.abort?.();
   stopSpeaking();
 });
@@ -393,7 +411,7 @@ async function submitLead() {
             v-model="draft"
             rows="1"
             maxlength="500"
-            :placeholder="isListening ? 'Listening…' : 'Ask anything about his work…'"
+            :placeholder="isListening ? 'Listening…' : 'Ask about his work…'"
             @input="autoGrowInput"
             @keydown.enter.exact.prevent="send"
           ></textarea>
@@ -767,6 +785,7 @@ async function submitLead() {
 
 .agent-input {
   display: flex;
+  align-items: flex-end;
   gap: 8px;
   padding: 12px 14px;
   border-top: 1px solid var(--rule);
@@ -774,17 +793,29 @@ async function submitLead() {
 
 .agent-input textarea {
   flex: 1;
+  min-width: 0;
   resize: none;
   font-family: var(--font-body);
   font-size: 0.92rem;
   line-height: 1.4;
-  padding: 9px 10px;
+  padding: 10px 12px;
   border: 1px solid var(--rule-strong);
   border-radius: var(--radius);
   background: var(--paper-raised);
   color: var(--ink);
+  min-height: 42px;
   max-height: 100px;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rule-strong) transparent;
+}
+
+.agent-input textarea::-webkit-scrollbar {
+  width: 6px;
+}
+
+.agent-input textarea::-webkit-scrollbar-thumb {
+  background: var(--rule-strong);
 }
 
 .agent-input textarea:focus-visible {
@@ -794,6 +825,7 @@ async function submitLead() {
 
 .agent-input .btn {
   padding: 9px 16px;
+  min-height: 42px;
   align-self: flex-end;
 }
 
@@ -803,6 +835,7 @@ async function submitLead() {
   justify-content: center;
   flex-shrink: 0;
   width: 42px;
+  height: 42px;
   align-self: flex-end;
   border: 1px solid var(--rule-strong);
   border-radius: var(--radius);
