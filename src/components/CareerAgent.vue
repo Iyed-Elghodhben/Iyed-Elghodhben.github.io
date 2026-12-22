@@ -77,6 +77,8 @@ let recordTimer = null;
 let recordCap = null;
 // Set when the visitor cancels, so onstop discards the clip instead of transcribing it.
 let recordingCancelled = false;
+// Holds the playable clip URL between transcription and send(), so the sent message can carry it.
+let pendingAudioUrl = null;
 
 function pickMimeType() {
   const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"];
@@ -163,6 +165,7 @@ async function transcribeAndSend(blob) {
       error.value = "Didn't catch that — try recording again, or type your question.";
       return;
     }
+    pendingAudioUrl = URL.createObjectURL(blob);
     draft.value = text;
     await send();
   } catch {
@@ -193,7 +196,15 @@ function toggleSpeakReplies() {
 watch(
   messages,
   (value) => {
-    sessionStorage.setItem(MESSAGES_KEY, JSON.stringify(value));
+    // Strip audioUrl before persisting — object URLs are dead after a reload and the clip
+    // itself isn't stored, so a restored conversation keeps the transcript as plain text.
+    const serializable = value.map((m) => {
+      if (!m.audioUrl) return m;
+      const copy = { ...m };
+      delete copy.audioUrl;
+      return copy;
+    });
+    sessionStorage.setItem(MESSAGES_KEY, JSON.stringify(serializable));
   },
   { deep: true },
 );
@@ -309,7 +320,12 @@ async function send() {
   if (!content || isLoading.value) return;
 
   track("chat_message_sent");
-  messages.value.push({ role: "user", content });
+  const userMessage = { role: "user", content };
+  if (pendingAudioUrl) {
+    userMessage.audioUrl = pendingAudioUrl;
+    pendingAudioUrl = null;
+  }
+  messages.value.push(userMessage);
   draft.value = "";
   error.value = "";
   isLoading.value = true;
@@ -413,6 +429,7 @@ async function submitLead() {
               <span class="agent-avatar" aria-hidden="true">EI</span>
               <span class="agent-human-badge">Iyed, personally</span>
             </div>
+            <audio v-if="m.audioUrl" class="agent-audio" :src="m.audioUrl" controls preload="metadata"></audio>
             <p>{{ m.content }}</p>
           </div>
           <div v-if="isLoading" class="agent-message assistant agent-typing">
@@ -707,6 +724,18 @@ async function submitLead() {
   background: var(--green-tint);
   border: 1px solid var(--green-600);
   color: var(--ink);
+}
+
+.agent-audio {
+  display: block;
+  width: 240px;
+  max-width: 100%;
+  height: 40px;
+  margin-bottom: 6px;
+}
+
+.agent-message.user .agent-audio {
+  margin-left: auto;
 }
 
 .agent-human-meta {
