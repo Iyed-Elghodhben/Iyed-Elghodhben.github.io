@@ -45,86 +45,130 @@ function getSessionId() {
 }
 const sessionId = getSessionId();
 
-// --- Voice mode (free, browser-native): speech-to-text to ask, text-to-speech to answer.
-// Uses the Web Speech API — no backend, no API keys, no cost. Speech recognition is
-// Chrome/Edge-only, so the mic button is hidden where unsupported and typing still works.
-const SpeechRecognitionClass =
-  typeof window !== "undefined" ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
-const voiceSupported = !!SpeechRecognitionClass;
+// --- Voice messages (Messenger-style): the visitor records, decides when to stop, and the clip
+// is transcribed by Whisper on the worker, then sent to the agent like a typed question. Uses
+// MediaRecorder + getUserMedia (works on every modern browser, including iOS Safari), so it
+// degrades to typing only where that API is genuinely missing.
+const voiceSupported =
+  typeof navigator !== "undefined" &&
+  !!navigator.mediaDevices?.getUserMedia &&
+  typeof MediaRecorder !== "undefined";
 const speechSupported = typeof window !== "undefined" && "speechSynthesis" in window;
 
-const isListening = ref(false);
+const isRecording = ref(false);
+const isTranscribing = ref(false);
+const recordSeconds = ref(0);
 // Whether the agent reads answers aloud. Persisted across sessions so the choice sticks.
 const speakReplies = ref(typeof localStorage !== "undefined" && localStorage.getItem("career-agent-speak") === "1");
 
-let recognition = null;
+const recordTime = computed(() => {
+  const m = Math.floor(recordSeconds.value / 60);
+  const s = recordSeconds.value % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+});
 
-// Recognition already stops on its own when the visitor stops talking (continuous = false).
-// This is a hard safety cap so a hot mic — background noise, someone who walked away — can't
-// keep listening indefinitely; it force-stops after 60s and sends whatever was captured.
-const MAX_LISTEN_MS = 60 * 1000;
-let listenTimeout = null;
+// Hard cap so a hot mic — background noise, someone who walked away — can't record forever.
+const MAX_RECORD_MS = 60 * 1000;
 
-function clearListenTimeout() {
-  if (listenTimeout) {
-    clearTimeout(listenTimeout);
-    listenTimeout = null;
+let mediaRecorder = null;
+let mediaStream = null;
+let audioChunks = [];
+let recordTimer = null;
+let recordCap = null;
+// Set when the visitor cancels, so onstop discards the clip instead of transcribing it.
+let recordingCancelled = false;
+
+function pickMimeType() {
+  const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"];
+  return candidates.find((t) => MediaRecorder.isTypeSupported?.(t)) || "";
+}
+
+function cleanupRecording() {
+  if (recordTimer) {
+    clearInterval(recordTimer);
+    recordTimer = null;
+  }
+  if (recordCap) {
+    clearTimeout(recordCap);
+    recordCap = null;
+  }
+  if (mediaStream) {
+    mediaStream.getTracks().forEach((t) => t.stop());
+    mediaStream = null;
   }
 }
 
-function ensureRecognition() {
-  if (recognition || !voiceSupported) return recognition;
-  recognition = new SpeechRecognitionClass();
-  recognition.lang = "en-US";
-  recognition.interimResults = true;
-  recognition.maxAlternatives = 1;
-
-  recognition.onresult = (event) => {
-    let transcript = "";
-    for (let i = event.resultIndex; i < event.results.length; i++) {
-      transcript += event.results[i][0].transcript;
-    }
-    draft.value = transcript;
-    autoGrowInput();
-    // A final result means the visitor stopped speaking — send the question automatically.
-    if (event.results[event.results.length - 1].isFinal) {
-      isListening.value = false;
-      recognition.stop();
-      send();
-    }
-  };
-
-  recognition.onerror = () => {
-    isListening.value = false;
-  };
-  // Fires on every stop path — natural end-of-speech, manual stop, or the 60s cap — so clear
-  // the safety timer here once rather than in each caller.
-  recognition.onend = () => {
-    isListening.value = false;
-    clearListenTimeout();
-  };
-  return recognition;
-}
-
-function toggleListening() {
-  if (!voiceSupported) return;
-  if (isListening.value) {
-    recognition?.stop();
-    isListening.value = false;
+async function startRecording() {
+  if (!voiceSupported || isRecording.value || isTranscribing.value) return;
+  // Hearing the previous answer while recording a new question is jarring — cut it off.
+  stopSpeaking();
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    // Permission denied or no mic — stay silent and let the visitor type instead.
     return;
   }
-  // Talking over the previous spoken answer is jarring — cut it off before listening.
-  stopSpeaking();
-  const rec = ensureRecognition();
-  draft.value = "";
+  audioChunks = [];
+  recordingCancelled = false;
+  const mimeType = pickMimeType();
+  mediaRecorder = new MediaRecorder(mediaStream, mimeType ? { mimeType } : undefined);
+
+  mediaRecorder.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) audioChunks.push(e.data);
+  };
+  mediaRecorder.onstop = () => {
+    const chunks = audioChunks;
+    const type = mediaRecorder?.mimeType || "audio/webm";
+    audioChunks = [];
+    cleanupRecording();
+    isRecording.value = false;
+    if (recordingCancelled || chunks.length === 0) return;
+    transcribeAndSend(new Blob(chunks, { type }));
+  };
+
+  mediaRecorder.start();
+  isRecording.value = true;
+  recordSeconds.value = 0;
+  track("voice_record");
+  recordTimer = setInterval(() => {
+    recordSeconds.value += 1;
+  }, 1000);
+  recordCap = setTimeout(() => stopRecording(), MAX_RECORD_MS);
+}
+
+function stopRecording() {
+  if (mediaRecorder && mediaRecorder.state !== "inactive") {
+    mediaRecorder.stop(); // fires onstop → transcribeAndSend
+  }
+}
+
+function cancelRecording() {
+  recordingCancelled = true;
+  stopRecording();
+}
+
+async function transcribeAndSend(blob) {
+  isTranscribing.value = true;
+  error.value = "";
   try {
-    rec.start();
-    isListening.value = true;
-    track("voice_ask");
-    listenTimeout = setTimeout(() => recognition?.stop(), MAX_LISTEN_MS);
+    const res = await fetch(`${AGENT_ENDPOINT}/transcribe`, {
+      method: "POST",
+      headers: { "Content-Type": blob.type || "application/octet-stream" },
+      body: blob,
+    });
+    if (!res.ok) throw new Error("bad-status");
+    const data = await res.json();
+    const text = (data.text || "").trim();
+    if (!text) {
+      error.value = "Didn't catch that — try recording again, or type your question.";
+      return;
+    }
+    draft.value = text;
+    await send();
   } catch {
-    // start() throws if called while a previous session is still winding down — just reset.
-    isListening.value = false;
+    error.value = "Couldn't transcribe that — try again, or type your question.";
+  } finally {
+    isTranscribing.value = false;
   }
 }
 
@@ -231,15 +275,16 @@ onMounted(() => {
 });
 onUnmounted(() => {
   stopHumanReplyPolling();
-  clearListenTimeout();
-  recognition?.abort?.();
+  recordingCancelled = true;
+  stopRecording();
+  cleanupRecording();
   stopSpeaking();
 });
 
-// Closing the panel should silence any answer still being read aloud and stop the mic.
+// Closing the panel should silence any answer still being read aloud and discard any recording.
 watch(isOpen, (open) => {
   if (!open) {
-    recognition?.stop();
+    cancelRecording();
     stopSpeaking();
   }
 });
@@ -406,28 +451,58 @@ async function submitLead() {
         <p v-else-if="leadStatus === 'sent'" class="agent-lead-success">✓ Done — Iyed will reach out to you directly.</p>
 
         <form class="agent-input" @submit.prevent="send">
-          <textarea
-            ref="inputEl"
-            v-model="draft"
-            rows="1"
-            maxlength="500"
-            :placeholder="isListening ? 'Listening…' : 'Ask about his work…'"
-            @input="autoGrowInput"
-            @keydown.enter.exact.prevent="send"
-          ></textarea>
-          <button
-            v-if="voiceSupported"
-            class="agent-mic"
-            :class="{ listening: isListening }"
-            type="button"
-            :aria-pressed="isListening"
-            :aria-label="isListening ? 'Stop listening' : 'Ask by voice'"
-            :title="isListening ? 'Listening… click to stop' : 'Ask by voice'"
-            @click="toggleListening"
-          >
-            🎤
-          </button>
-          <button class="btn btn-primary" type="submit" :disabled="isLoading || !draft.trim()">Send</button>
+          <template v-if="isRecording">
+            <button
+              class="agent-mic agent-mic-cancel"
+              type="button"
+              aria-label="Cancel recording"
+              title="Cancel"
+              @click="cancelRecording"
+            >
+              ✕
+            </button>
+            <div class="agent-recording" aria-live="polite">
+              <span class="agent-rec-dot" aria-hidden="true"></span>
+              <span class="agent-rec-time">{{ recordTime }}</span>
+              <span class="agent-rec-label">Recording…</span>
+            </div>
+            <button
+              class="agent-mic listening"
+              type="button"
+              aria-label="Stop and send"
+              title="Stop & send"
+              @click="stopRecording"
+            >
+              ⏹
+            </button>
+          </template>
+
+          <div v-else-if="isTranscribing" class="agent-recording" aria-live="polite">
+            <span class="agent-rec-label">Transcribing…</span>
+          </div>
+
+          <template v-else>
+            <textarea
+              ref="inputEl"
+              v-model="draft"
+              rows="1"
+              maxlength="500"
+              placeholder="Ask about his work…"
+              @input="autoGrowInput"
+              @keydown.enter.exact.prevent="send"
+            ></textarea>
+            <button
+              v-if="voiceSupported"
+              class="agent-mic"
+              type="button"
+              aria-label="Record a voice message"
+              title="Record a voice message"
+              @click="startRecording"
+            >
+              🎤
+            </button>
+            <button class="btn btn-primary" type="submit" :disabled="isLoading || !draft.trim()">Send</button>
+          </template>
         </form>
       </div>
     </Transition>
@@ -857,6 +932,59 @@ async function submitLead() {
   animation: agent-mic-pulse 1.2s ease-in-out infinite;
 }
 
+.agent-mic-cancel {
+  font-size: 0.85rem;
+  color: var(--ink-soft);
+}
+
+.agent-mic-cancel:hover {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+.agent-recording {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 0 12px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius);
+  background: var(--paper-raised);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--ink-soft);
+}
+
+.agent-rec-dot {
+  width: 9px;
+  height: 9px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--amber);
+  animation: agent-rec-blink 1s ease-in-out infinite;
+}
+
+.agent-rec-time {
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.agent-rec-label {
+  color: var(--ink-faint);
+}
+
+@keyframes agent-rec-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+
 @keyframes agent-mic-pulse {
   0%,
   100% {
@@ -879,7 +1007,8 @@ async function submitLead() {
   .agent-panel-leave-active,
   .agent-message,
   .agent-dots span,
-  .agent-mic.listening {
+  .agent-mic.listening,
+  .agent-rec-dot {
     animation: none;
     transition: none;
   }
