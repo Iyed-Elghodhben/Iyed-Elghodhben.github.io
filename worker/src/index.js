@@ -538,7 +538,9 @@ export default {
         notifyTelegramOfQuestion(env, latestQuestion, "[rate limited — visitor is waiting for a human reply]", allowedOrigin, false, ip, sessionId),
       );
 
-      return json({ reply }, 200, headers);
+      // rateLimited lets the widget surface the "Chat with Iyed live" escalation here too, not
+      // just on a hard error — the model never ran, so this is exactly a "can't answer" moment.
+      return json({ reply, rateLimited: true }, 200, headers);
     }
 
     if (url.pathname === "/lead") {
