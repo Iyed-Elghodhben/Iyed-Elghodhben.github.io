@@ -8,6 +8,42 @@ const suggestions = [
   "Is he open to new roles?",
 ];
 
+// Tawk.to live-chat escalation. Paste your Property ID and Widget ID from the Tawk dashboard
+// (Administration → Channels → Chat Widget) to enable the "Chat with Iyed live" hand-off that
+// appears when the AI can't answer. Left blank, Tawk is never loaded and the button never shows.
+const TAWK_PROPERTY_ID = "6b2d547d6907494429a0b384";
+const TAWK_WIDGET_ID = "1kakh42rt";
+const tawkEnabled = TAWK_PROPERTY_ID.length > 0;
+
+let tawkLoaded = false;
+function loadTawkScript() {
+  if (tawkLoaded || typeof document === "undefined") return;
+  tawkLoaded = true;
+  const s = document.createElement("script");
+  s.async = true;
+  s.src = `https://embed.tawk.to/${TAWK_PROPERTY_ID}/${TAWK_WIDGET_ID}`;
+  s.charset = "UTF-8";
+  s.setAttribute("crossorigin", "*");
+  document.head.appendChild(s);
+}
+
+// Opens the live chat on demand. Tawk is loaded lazily on the first escalation, so visitors who
+// never need a human never pull in the third-party script.
+function openLiveChat() {
+  if (!tawkEnabled) return;
+  track("live_chat_escalation");
+  window.Tawk_API = window.Tawk_API || {};
+  // Once the visitor minimizes the live chat, hide its launcher so it doesn't linger in the corner.
+  window.Tawk_API.onChatMinimized = () => window.Tawk_API.hideWidget?.();
+  if (tawkLoaded && window.Tawk_API.maximize) {
+    window.Tawk_API.showWidget?.();
+    window.Tawk_API.maximize();
+    return;
+  }
+  window.Tawk_API.onLoad = () => window.Tawk_API.maximize();
+  loadTawkScript();
+}
+
 // Persisted per-tab so a page refresh doesn't wipe the conversation the visitor was having —
 // without this, Iyed's reply could arrive after a reload and have nothing to show up in.
 const MESSAGES_KEY = "career-agent-messages";
@@ -26,8 +62,13 @@ const messages = ref(loadSavedMessages());
 const draft = ref("");
 const isLoading = ref(false);
 const error = ref("");
+const rateLimited = ref(false);
 const messagesEl = ref(null);
 const inputEl = ref(null);
+
+// The live-chat hand-off shows whenever the AI genuinely couldn't answer — a hard error or a
+// rate-limit (model skipped) — and only if Tawk is actually configured.
+const showEscalation = computed(() => tawkEnabled && (Boolean(error.value) || rateLimited.value));
 
 // Identifies this chat to the worker so Iyed can reply directly via Telegram with
 // `/reply <sessionId> <message>` — short on purpose, since he has to type it on his phone.
@@ -369,6 +410,7 @@ async function send() {
   messages.value.push(userMessage);
   draft.value = "";
   error.value = "";
+  rateLimited.value = false;
   isLoading.value = true;
   await nextTick();
   autoGrowInput(); // collapse back to one row now that draft is empty
@@ -384,6 +426,7 @@ async function send() {
     if (!res.ok) throw new Error("bad-status");
 
     const data = await res.json();
+    if (data.rateLimited) rateLimited.value = true;
     messages.value.push({ role: "assistant", content: data.reply });
     speak(data.reply);
     armHumanReplyPolling();
@@ -492,6 +535,9 @@ async function submitLead() {
             </p>
           </div>
           <p v-if="error" class="agent-error">{{ error }}</p>
+          <button v-if="showEscalation" class="agent-live-btn" type="button" @click="openLiveChat">
+            💬 Chat with Iyed live
+          </button>
         </div>
 
         <div v-if="messages.length === 0" class="agent-suggestions">
@@ -890,6 +936,27 @@ async function submitLead() {
   color: var(--amber);
   font-size: 0.85rem;
   font-family: var(--font-mono);
+}
+
+.agent-live-btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 8px 14px;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  border: 1px solid var(--green-900);
+  border-radius: var(--radius);
+  background: var(--green-900);
+  color: var(--paper-raised);
+  cursor: pointer;
+  transition: background 0.18s ease;
+}
+
+.agent-live-btn:hover {
+  background: var(--green-600);
 }
 
 .agent-suggestions {
