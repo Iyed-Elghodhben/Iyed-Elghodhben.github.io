@@ -32,6 +32,9 @@ function loadTawkScript() {
 function openLiveChat() {
   if (!tawkEnabled) return;
   track("live_chat_escalation");
+  // Hand off cleanly: close our panel so the two chat windows don't overlap in the corner.
+  // (Closing it also stops any in-progress recording/playback via the isOpen watcher.)
+  isOpen.value = false;
   window.Tawk_API = window.Tawk_API || {};
   // Once the visitor minimizes the live chat, hide its launcher so it doesn't linger in the corner.
   window.Tawk_API.onChatMinimized = () => window.Tawk_API.hideWidget?.();
