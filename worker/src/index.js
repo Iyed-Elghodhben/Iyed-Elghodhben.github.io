@@ -206,28 +206,6 @@ async function handleVisit(request, env, ctx, headers, origin, ip) {
   return json({ ok: true }, 200, headers);
 }
 
-// Speech-to-text for voice messages: takes the raw recorded audio as the request body and runs
-// it through Whisper on Workers AI — the same free AI binding the chat uses, no extra service or
-// API key. Returns the transcript so the frontend can send it to the agent like a typed question.
-async function handleTranscribe(request, env, headers) {
-  const buf = await request.arrayBuffer();
-  if (!buf || buf.byteLength === 0) {
-    return json({ error: "No audio received" }, 400, headers);
-  }
-  // ~8 MB ceiling — a minute of Opus is far under this; anything larger is likely abuse.
-  if (buf.byteLength > 8 * 1024 * 1024) {
-    return json({ error: "Audio too large" }, 413, headers);
-  }
-  try {
-    const model = env.WHISPER_MODEL || "@cf/openai/whisper";
-    const result = await env.AI.run(model, { audio: [...new Uint8Array(buf)] });
-    const text = typeof result?.text === "string" ? result.text.trim() : "";
-    return json({ text }, 200, headers);
-  } catch (err) {
-    return json({ error: "Transcription failed", detail: String(err?.message || err) }, 502, headers);
-  }
-}
-
 async function handleLead(request, env, ctx, headers, ip) {
   let body;
   try {
@@ -507,12 +485,7 @@ export default {
       // chat endpoint is different: rather than leave the visitor stuck on an error, skip the
       // (costly) model call but still notify Iyed with the same tap-to-reply button, and hand
       // the visitor a reply that keeps the widget listening for him instead of a dead end.
-      if (
-        url.pathname === "/lead" ||
-        url.pathname === "/track" ||
-        url.pathname === "/visit" ||
-        url.pathname === "/transcribe"
-      ) {
+      if (url.pathname === "/lead" || url.pathname === "/track" || url.pathname === "/visit") {
         return json(
           { error: "Too many requests — please wait a moment before asking again." },
           429,
@@ -553,10 +526,6 @@ export default {
 
     if (url.pathname === "/visit") {
       return handleVisit(request, env, ctx, headers, allowedOrigin, ip);
-    }
-
-    if (url.pathname === "/transcribe") {
-      return handleTranscribe(request, env, headers);
     }
 
     let body;

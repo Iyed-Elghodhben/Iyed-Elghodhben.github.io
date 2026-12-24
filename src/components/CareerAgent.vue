@@ -33,11 +33,16 @@ function openLiveChat() {
   if (!tawkEnabled) return;
   track("live_chat_escalation");
   // Hand off cleanly: close our panel so the two chat windows don't overlap in the corner.
-  // (Closing it also stops any in-progress recording/playback via the isOpen watcher.)
   isOpen.value = false;
   window.Tawk_API = window.Tawk_API || {};
-  // Once the visitor minimizes the live chat, hide its launcher so it doesn't linger in the corner.
-  window.Tawk_API.onChatMinimized = () => window.Tawk_API.hideWidget?.();
+  // When the visitor closes/minimizes the live chat, hide Tawk's launcher and bring the AI agent
+  // conversation back so they return to where they were.
+  const backToAgent = () => {
+    window.Tawk_API.hideWidget?.();
+    isOpen.value = true;
+  };
+  window.Tawk_API.onChatMinimized = backToAgent;
+  window.Tawk_API.onChatEnded = backToAgent;
   if (tawkLoaded && window.Tawk_API.maximize) {
     window.Tawk_API.showWidget?.();
     window.Tawk_API.maximize();
@@ -89,202 +94,10 @@ function getSessionId() {
 }
 const sessionId = getSessionId();
 
-// --- Voice messages (Messenger-style): the visitor records, decides when to stop, and the clip
-// is transcribed by Whisper on the worker, then sent to the agent like a typed question. Uses
-// MediaRecorder + getUserMedia (works on every modern browser, including iOS Safari), so it
-// degrades to typing only where that API is genuinely missing.
-const voiceSupported =
-  typeof navigator !== "undefined" &&
-  !!navigator.mediaDevices?.getUserMedia &&
-  typeof MediaRecorder !== "undefined";
-const speechSupported = typeof window !== "undefined" && "speechSynthesis" in window;
-
-const isRecording = ref(false);
-const isTranscribing = ref(false);
-const recordSeconds = ref(0);
-// Whether the agent reads answers aloud. Persisted across sessions so the choice sticks.
-const speakReplies = ref(typeof localStorage !== "undefined" && localStorage.getItem("career-agent-speak") === "1");
-
-const recordTime = computed(() => {
-  const m = Math.floor(recordSeconds.value / 60);
-  const s = recordSeconds.value % 60;
-  return `${m}:${String(s).padStart(2, "0")}`;
-});
-
-// Hard cap so a hot mic — background noise, someone who walked away — can't record forever.
-const MAX_RECORD_MS = 60 * 1000;
-
-let mediaRecorder = null;
-let mediaStream = null;
-let audioChunks = [];
-let recordTimer = null;
-let recordCap = null;
-// Set when the visitor cancels, so onstop discards the clip instead of transcribing it.
-let recordingCancelled = false;
-// Holds the playable clip (and its length) between transcription and send(), so the sent message
-// can carry them into its bubble.
-let pendingAudioUrl = null;
-let pendingAudioDuration = 0;
-
-// Playback state for the voice-message bubbles — only one clip plays at a time.
-const playingId = ref(null);
-const audioProgress = ref(0);
-let currentAudio = null;
-
-function formatDuration(total) {
-  const s = Math.max(0, Math.round(total || 0));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-}
-
-function toggleAudio(message, id) {
-  if (playingId.value === id) {
-    currentAudio?.pause();
-    playingId.value = null;
-    return;
-  }
-  currentAudio?.pause();
-  currentAudio = new Audio(message.audioUrl);
-  playingId.value = id;
-  audioProgress.value = 0;
-  currentAudio.ontimeupdate = () => {
-    if (currentAudio?.duration) audioProgress.value = currentAudio.currentTime / currentAudio.duration;
-  };
-  currentAudio.onended = () => {
-    playingId.value = null;
-    audioProgress.value = 0;
-  };
-  currentAudio.play().catch(() => {
-    playingId.value = null;
-  });
-}
-
-function pickMimeType() {
-  const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"];
-  return candidates.find((t) => MediaRecorder.isTypeSupported?.(t)) || "";
-}
-
-function cleanupRecording() {
-  if (recordTimer) {
-    clearInterval(recordTimer);
-    recordTimer = null;
-  }
-  if (recordCap) {
-    clearTimeout(recordCap);
-    recordCap = null;
-  }
-  if (mediaStream) {
-    mediaStream.getTracks().forEach((t) => t.stop());
-    mediaStream = null;
-  }
-}
-
-async function startRecording() {
-  if (!voiceSupported || isRecording.value || isTranscribing.value) return;
-  // Hearing the previous answer while recording a new question is jarring — cut it off.
-  stopSpeaking();
-  try {
-    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  } catch {
-    // Permission denied or no mic — stay silent and let the visitor type instead.
-    return;
-  }
-  audioChunks = [];
-  recordingCancelled = false;
-  const mimeType = pickMimeType();
-  mediaRecorder = new MediaRecorder(mediaStream, mimeType ? { mimeType } : undefined);
-
-  mediaRecorder.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) audioChunks.push(e.data);
-  };
-  mediaRecorder.onstop = () => {
-    const chunks = audioChunks;
-    const type = mediaRecorder?.mimeType || "audio/webm";
-    audioChunks = [];
-    cleanupRecording();
-    isRecording.value = false;
-    if (recordingCancelled || chunks.length === 0) return;
-    transcribeAndSend(new Blob(chunks, { type }));
-  };
-
-  mediaRecorder.start();
-  isRecording.value = true;
-  recordSeconds.value = 0;
-  track("voice_record");
-  recordTimer = setInterval(() => {
-    recordSeconds.value += 1;
-  }, 1000);
-  recordCap = setTimeout(() => stopRecording(), MAX_RECORD_MS);
-}
-
-function stopRecording() {
-  if (mediaRecorder && mediaRecorder.state !== "inactive") {
-    mediaRecorder.stop(); // fires onstop → transcribeAndSend
-  }
-}
-
-function cancelRecording() {
-  recordingCancelled = true;
-  stopRecording();
-}
-
-async function transcribeAndSend(blob) {
-  isTranscribing.value = true;
-  error.value = "";
-  try {
-    const res = await fetch(`${AGENT_ENDPOINT}/transcribe`, {
-      method: "POST",
-      headers: { "Content-Type": blob.type || "application/octet-stream" },
-      body: blob,
-    });
-    if (!res.ok) throw new Error("bad-status");
-    const data = await res.json();
-    const text = (data.text || "").trim();
-    if (!text) {
-      error.value = "Didn't catch that — try recording again, or type your question.";
-      return;
-    }
-    pendingAudioUrl = URL.createObjectURL(blob);
-    pendingAudioDuration = recordSeconds.value;
-    draft.value = text;
-    await send();
-  } catch {
-    error.value = "Couldn't transcribe that — try again, or type your question.";
-  } finally {
-    isTranscribing.value = false;
-  }
-}
-
-function stopSpeaking() {
-  if (speechSupported) window.speechSynthesis.cancel();
-}
-
-function speak(text) {
-  if (!speakReplies.value || !speechSupported || !text) return;
-  stopSpeaking();
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = "en-US";
-  window.speechSynthesis.speak(utterance);
-}
-
-function toggleSpeakReplies() {
-  speakReplies.value = !speakReplies.value;
-  localStorage.setItem("career-agent-speak", speakReplies.value ? "1" : "0");
-  if (!speakReplies.value) stopSpeaking();
-}
-
 watch(
   messages,
   (value) => {
-    // Strip audioUrl before persisting — object URLs are dead after a reload and the clip
-    // itself isn't stored, so a restored conversation keeps the transcript as plain text.
-    const serializable = value.map((m) => {
-      if (!m.audioUrl) return m;
-      const copy = { ...m };
-      delete copy.audioUrl;
-      delete copy.audioDuration;
-      return copy;
-    });
-    sessionStorage.setItem(MESSAGES_KEY, JSON.stringify(serializable));
+    sessionStorage.setItem(MESSAGES_KEY, JSON.stringify(value));
   },
   { deep: true },
 );
@@ -364,24 +177,7 @@ onMounted(() => {
     armHumanReplyPolling();
   }
 });
-onUnmounted(() => {
-  stopHumanReplyPolling();
-  recordingCancelled = true;
-  stopRecording();
-  cleanupRecording();
-  currentAudio?.pause();
-  stopSpeaking();
-});
-
-// Closing the panel should silence any answer still being read aloud and discard any recording.
-watch(isOpen, (open) => {
-  if (!open) {
-    cancelRecording();
-    currentAudio?.pause();
-    playingId.value = null;
-    stopSpeaking();
-  }
-});
+onUnmounted(stopHumanReplyPolling);
 
 async function ask(question) {
   track("suggestion_clicked");
@@ -403,14 +199,7 @@ async function send() {
   if (!content || isLoading.value) return;
 
   track("chat_message_sent");
-  const userMessage = { role: "user", content };
-  if (pendingAudioUrl) {
-    userMessage.audioUrl = pendingAudioUrl;
-    userMessage.audioDuration = pendingAudioDuration;
-    pendingAudioUrl = null;
-    pendingAudioDuration = 0;
-  }
-  messages.value.push(userMessage);
+  messages.value.push({ role: "user", content });
   draft.value = "";
   error.value = "";
   rateLimited.value = false;
@@ -431,7 +220,6 @@ async function send() {
     const data = await res.json();
     if (data.rateLimited) rateLimited.value = true;
     messages.value.push({ role: "assistant", content: data.reply });
-    speak(data.reply);
     armHumanReplyPolling();
   } catch {
     error.value = "Couldn't reach the agent right now — email iyed.elghodhben@gmail.com directly.";
@@ -491,20 +279,7 @@ async function submitLead() {
             <p class="eyebrow">AI Career Agent</p>
             <h3>Ask about Iyed's work</h3>
           </div>
-          <div class="agent-header-actions">
-            <button
-              v-if="speechSupported"
-              class="agent-icon-btn"
-              type="button"
-              :aria-pressed="speakReplies"
-              :aria-label="speakReplies ? 'Turn off spoken answers' : 'Read answers aloud'"
-              :title="speakReplies ? 'Spoken answers: on' : 'Spoken answers: off'"
-              @click="toggleSpeakReplies"
-            >
-              {{ speakReplies ? "🔊" : "🔇" }}
-            </button>
-            <button class="agent-close" type="button" aria-label="Close chat" @click="isOpen = false">✕</button>
-          </div>
+          <button class="agent-close" type="button" aria-label="Close chat" @click="isOpen = false">✕</button>
         </header>
 
         <div ref="messagesEl" class="agent-messages">
@@ -516,20 +291,6 @@ async function submitLead() {
               <span class="agent-avatar" aria-hidden="true">EI</span>
               <span class="agent-human-badge">Iyed, personally</span>
             </div>
-            <button
-              v-if="m.audioUrl"
-              class="agent-voice"
-              :class="{ playing: playingId === i }"
-              type="button"
-              :aria-label="playingId === i ? 'Pause voice message' : 'Play voice message'"
-              @click="toggleAudio(m, i)"
-            >
-              <span class="agent-voice-icon" aria-hidden="true">{{ playingId === i ? "⏸" : "▶" }}</span>
-              <span class="agent-voice-bar">
-                <span class="agent-voice-fill" :style="{ width: (playingId === i ? audioProgress * 100 : 0) + '%' }"></span>
-              </span>
-              <span class="agent-voice-time">{{ formatDuration(m.audioDuration) }}</span>
-            </button>
             <p>{{ m.content }}</p>
           </div>
           <div v-if="isLoading" class="agent-message assistant agent-typing">
@@ -571,58 +332,16 @@ async function submitLead() {
         <p v-else-if="leadStatus === 'sent'" class="agent-lead-success">✓ Done — Iyed will reach out to you directly.</p>
 
         <form class="agent-input" @submit.prevent="send">
-          <template v-if="isRecording">
-            <button
-              class="agent-mic agent-mic-cancel"
-              type="button"
-              aria-label="Cancel recording"
-              title="Cancel"
-              @click="cancelRecording"
-            >
-              ✕
-            </button>
-            <div class="agent-recording" aria-live="polite">
-              <span class="agent-rec-dot" aria-hidden="true"></span>
-              <span class="agent-rec-time">{{ recordTime }}</span>
-              <span class="agent-rec-label">Recording…</span>
-            </div>
-            <button
-              class="agent-mic listening"
-              type="button"
-              aria-label="Stop and send"
-              title="Stop & send"
-              @click="stopRecording"
-            >
-              ⏹
-            </button>
-          </template>
-
-          <div v-else-if="isTranscribing" class="agent-recording" aria-live="polite">
-            <span class="agent-rec-label">Transcribing…</span>
-          </div>
-
-          <template v-else>
-            <textarea
-              ref="inputEl"
-              v-model="draft"
-              rows="1"
-              maxlength="500"
-              placeholder="Ask about his work…"
-              @input="autoGrowInput"
-              @keydown.enter.exact.prevent="send"
-            ></textarea>
-            <button
-              v-if="voiceSupported"
-              class="agent-mic"
-              type="button"
-              aria-label="Record a voice message"
-              title="Record a voice message"
-              @click="startRecording"
-            >
-              🎤
-            </button>
-            <button class="btn btn-primary" type="submit" :disabled="isLoading || !draft.trim()">Send</button>
-          </template>
+          <textarea
+            ref="inputEl"
+            v-model="draft"
+            rows="1"
+            maxlength="500"
+            placeholder="Ask about his work…"
+            @input="autoGrowInput"
+            @keydown.enter.exact.prevent="send"
+          ></textarea>
+          <button class="btn btn-primary" type="submit" :disabled="isLoading || !draft.trim()">Send</button>
         </form>
       </div>
     </Transition>
@@ -698,32 +417,6 @@ async function submitLead() {
 .agent-header h3 {
   font-size: 1.05rem;
   margin-top: 4px;
-}
-
-.agent-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.agent-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--radius);
-  background: var(--paper-raised);
-  font-size: 0.82rem;
-  line-height: 1;
-  cursor: pointer;
-  transition: background 0.18s ease, border-color 0.18s ease;
-}
-
-.agent-icon-btn:hover {
-  border-color: var(--green-600);
 }
 
 .agent-close {
@@ -827,54 +520,6 @@ async function submitLead() {
   background: var(--green-tint);
   border: 1px solid var(--green-600);
   color: var(--ink);
-}
-
-.agent-voice {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  width: 210px;
-  max-width: 100%;
-  margin-bottom: 6px;
-  padding: 8px 12px;
-  border: none;
-  border-radius: var(--radius);
-  background: var(--green-900);
-  color: var(--paper-raised);
-  font-family: var(--font-mono);
-  font-size: 0.78rem;
-  cursor: pointer;
-}
-
-.agent-message.user .agent-voice {
-  margin-left: auto;
-}
-
-.agent-voice-icon {
-  flex-shrink: 0;
-  font-size: 0.7rem;
-  line-height: 1;
-}
-
-.agent-voice-bar {
-  flex: 1;
-  height: 4px;
-  border-radius: 2px;
-  background: rgba(255, 255, 255, 0.28);
-  overflow: hidden;
-}
-
-.agent-voice-fill {
-  display: block;
-  height: 100%;
-  width: 0;
-  background: var(--paper-raised);
-  transition: width 0.12s linear;
-}
-
-.agent-voice-time {
-  flex-shrink: 0;
-  font-variant-numeric: tabular-nums;
 }
 
 .agent-human-meta {
@@ -1093,97 +738,6 @@ async function submitLead() {
   align-self: flex-end;
 }
 
-.agent-mic {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  width: 42px;
-  height: 42px;
-  align-self: flex-end;
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--radius);
-  background: var(--paper-raised);
-  font-size: 1rem;
-  line-height: 1;
-  cursor: pointer;
-  transition: background 0.18s ease, border-color 0.18s ease, transform 0.18s ease;
-}
-
-.agent-mic:hover {
-  border-color: var(--green-600);
-  transform: translateY(-1px);
-}
-
-.agent-mic.listening {
-  background: var(--green-900);
-  border-color: var(--green-900);
-  animation: agent-mic-pulse 1.2s ease-in-out infinite;
-}
-
-.agent-mic-cancel {
-  font-size: 0.85rem;
-  color: var(--ink-soft);
-}
-
-.agent-mic-cancel:hover {
-  border-color: var(--amber);
-  color: var(--amber);
-}
-
-.agent-recording {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 42px;
-  padding: 0 12px;
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--radius);
-  background: var(--paper-raised);
-  font-family: var(--font-mono);
-  font-size: 0.82rem;
-  color: var(--ink-soft);
-}
-
-.agent-rec-dot {
-  width: 9px;
-  height: 9px;
-  flex-shrink: 0;
-  border-radius: 50%;
-  background: var(--amber);
-  animation: agent-rec-blink 1s ease-in-out infinite;
-}
-
-.agent-rec-time {
-  font-variant-numeric: tabular-nums;
-  color: var(--ink);
-}
-
-.agent-rec-label {
-  color: var(--ink-faint);
-}
-
-@keyframes agent-rec-blink {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.25;
-  }
-}
-
-@keyframes agent-mic-pulse {
-  0%,
-  100% {
-    box-shadow: 0 0 0 0 rgba(15, 51, 34, 0.4);
-  }
-  50% {
-    box-shadow: 0 0 0 7px rgba(15, 51, 34, 0);
-  }
-}
-
 @media (max-width: 480px) {
   .agent-widget {
     right: 12px;
@@ -1195,9 +749,7 @@ async function submitLead() {
   .agent-panel-enter-active,
   .agent-panel-leave-active,
   .agent-message,
-  .agent-dots span,
-  .agent-mic.listening,
-  .agent-rec-dot {
+  .agent-dots span {
     animation: none;
     transition: none;
   }
